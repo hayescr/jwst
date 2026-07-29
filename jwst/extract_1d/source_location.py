@@ -1,6 +1,9 @@
 import logging
+import warnings
 
 import numpy as np
+from astropy.modeling import fitting, models
+from astropy.stats import sigma_clip
 from gwcs.wcstools import grid_from_bounding_box
 from scipy.interpolate import interp1d
 from stcal.alignment.util import wcs_bbox_from_shape
@@ -12,6 +15,10 @@ HORIZONTAL = 1
 """Horizontal dispersion axis."""
 VERTICAL = 2
 """Vertical dispersion axis."""
+
+# Ratio between sigma and FWHM for a Gaussian
+SIGMA_TO_FWHM = 2.355
+
 
 log = logging.getLogger(__name__)
 
@@ -219,6 +226,204 @@ def location_from_wcs(input_model, slit, make_trace=True):
         return None, None, None, None
 
     return middle, middle_wl, location, trace
+
+
+def location_from_fit(input_model, slit, make_trace=True):
+    """
+    Fit the cross-dispersion location of the spectrum.
+
+    None values will be returned if there was insufficient information
+    available, e.g. if the wavelength attribute or wcs function is not
+    defined.
+
+    Parameters
+    ----------
+    input_model : `~stdatamodels.jwst.datamodels.JwstDataModel`
+        The input science model containing metadata information.
+    slit : `~stdatamodels.jwst.datamodels.JwstDataModel` or None
+        One slit from a MultiSlitModel (or similar), or None.
+        The WCS and target coordinates will be retrieved from ``slit``
+        unless ``slit`` is None. In that case, they will be retrieved
+        from ``input_model``.
+
+    Returns
+    -------
+    middle : int or None
+        Pixel coordinate in the dispersion direction within the 2-D
+        cutout (or the entire input image) at the middle of the WCS
+        bounding box.  This is the point at which to determine the
+        nominal extraction location, in case it varies along the
+        spectrum.  The offset will then be the difference between
+        ``location`` (below) and the nominal location.
+    middle_wl : float or None
+        The wavelength at pixel ``middle``.
+    location : float or None
+        Pixel coordinate in the cross-dispersion direction within the
+        spectral image that is at the fit target location. If a source
+        position cannot be fit, the expected source location from WCS
+        is used. The spectral extraction region should be centered here.
+    trace : ndarray or None
+        An array of source positions, one per dispersion element, corresponding
+        to the location at each point in the wavelength array. If the
+        input data is resampled, the trace corresponds directly to the
+        location. If the trace could not be generated, or ``make_trace`` is
+        False, None is returned.
+    """
+    if slit is not None:
+        shape = slit.data.shape[-2:]
+        dispaxis = slit.meta.wcsinfo.dispersion_direction
+        data = slit.data
+        error = slit.err
+    else:
+        shape = input_model.data.shape[-2:]
+        dispaxis = input_model.meta.wcsinfo.dispersion_direction
+        data = input_model.data
+        error = input_model.err
+
+    # Calculate the expected source location from the WCS
+    middle, middle_wl, location, trace = location_from_wcs(input_model, slit, make_trace=make_trace)
+
+    if location is None:
+        return middle, middle_wl, location, trace
+
+    # Build a grid of cross-dispersion pixel positions for each pixel
+    bb = wcs_bbox_from_shape(shape)
+    x, y = grid_from_bounding_box(bb)
+
+    # Determine distance of each pixel from the trace in the
+    # cross-dispersion direction
+    expected_source_posn = location
+    if dispaxis == HORIZONTAL:
+        xdisp = y
+        if trace is not None:
+            expected_source_posn = trace
+    else:
+        xdisp = x
+        if trace is not None:
+            expected_source_posn = np.tile(trace, (shape[1], 1)).T
+
+    position = xdisp - expected_source_posn
+
+    # Fit the cross dispersion position of the source relative to the
+    # expected trace and calculate its net offset
+    offset = _fit_source_posn(position, data, error)
+
+    log.info(f"Applying an offset of {offset:0.2f} pixels based on fit source position")
+
+    # Add the offset to the location and trace
+    location += offset
+    if trace is not None:
+        trace += offset
+
+    return middle, middle_wl, location, trace
+
+
+def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
+    """
+    Fit cross-dispersion light distribution and measure offset.
+
+    Fits a Gaussian and linear background to the cross-dispersion light
+    distribution collapsed in wavelength to determine source offset from
+    the cross-dispersion center.
+
+    An offset of zero will be returned if the center of the Gaussian is
+    outside of the input position array, if the FWHM of the Gaussian is
+    less than one pixel, or if the amplitude of the Gaussian divided by
+    the median error across the input array is less than the requested
+    S/N.  Similarly if the model fitting fails, an offset of zero will be
+    returned.
+
+    Parameters
+    ----------
+    position : ndarray
+        Cross-dispersion distance (in pixels) of each pixel from a source trace.
+    flux : ndarray
+        Flux or surface brightness of each pixel.
+    error : ndarray
+        Errors for each pixel.
+    snr : int, optional
+        Threshold S/N ratio, by default 5
+    niter : int, optional
+        Number of iterations in fitting the Gaussian+linear background model,
+        by default 3
+    nsigma : int, optional
+        Number of sigma to use for the for the sigma clipping
+        when fitting the model, by default 5
+
+    Returns
+    -------
+    offset : float
+        Calculated offset of source from the cross-dispersion center. Zero if
+        model fitting fails.
+    """
+    position = position.flatten()
+    flux = flux.flatten()
+    error = error.flatten()
+    order = np.argsort(position)
+    position = position[order]
+    flux = flux[order]
+    error = error[order]
+
+    good = np.isfinite(position) & np.isfinite(flux) & np.isfinite(error)
+
+    # Use a sigma clipped standard deviation as a starting guess
+    # for the order of magnitude of the gaussian profile's amplitude
+    amplitude_guess = np.nanstd(sigma_clip(flux[good]))
+
+    # Initialize the Gaussian model using the correct amplitude and mean
+    g_init = models.Gaussian1D(
+        amplitude=np.abs(amplitude_guess),  # Amplitude from the good data
+        mean=0,  # Mean in terms of the original indices
+        stddev=1,
+        name="gaussian",
+    )
+
+    # define a model for a line
+    line_orig = models.Linear1D(slope=0, intercept=0.0, name="line")
+
+    profile_model = g_init + line_orig
+
+    # Fit the Gaussian model to the data
+    fitter = fitting.LevMarLSQFitter()
+    sigclip_fitter = fitting.FittingWithOutlierRemoval(
+        fitter, sigma_clip, niter=niter, sigma=nsigma
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fit_model, _ = sigclip_fitter(profile_model, position[good], flux[good])
+    # Check that the fit was good
+    offset = 0
+    if 1 <= fitter.fit_info["ierr"] <= 4:
+        amplitude = fit_model["gaussian"].amplitude.value
+        center = fit_model["gaussian"].mean.value
+        fwhm = SIGMA_TO_FWHM * fit_model["gaussian"].stddev.value
+
+        # Calculate a typical error for the purposes of evaluating the S/N
+        # of the fit peak
+        typical_error = np.nanmedian(error[good])
+
+        # Check that the center of the gaussian is within the data range
+        outside_bounds = (center > np.nanmax(position)) or (center < np.nanmin(position))
+
+        # If the gaussian amplitude is below the typical noise (at some SNR threshold)
+        # or the FWHM is smaller than a pixel apply no offset
+        if (amplitude < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
+            offset = 0
+        else:
+            offset = center
+
+        # If you need to view the fits
+        # pos_mod = np.arange(
+        #     np.nanmin(position[good]), np.nanmax(position[good]), 0.01
+        # )
+        # plt.plot(position[good], flux[good], c='k', marker='.', ls='None')
+        # plt.plot(pos_mod, fit_model(pos_mod), c='r')
+        # plt.title(f"offset = {offset:0.3f}")
+        # plt.show()
+        # plt.close()
+
+    # offset should be added to the trace
+    return offset
 
 
 def _nirspec_trace_from_wcs(shape, bounding_box, wcs_ref, source_xpos, source_ypos):

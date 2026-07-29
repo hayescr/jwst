@@ -23,7 +23,7 @@ from jwst.datamodels.utils.tso_multispec import make_tso_specmodel
 from jwst.extract_1d import extract1d, spec_wcs
 from jwst.extract_1d.apply_apcorr import select_apcorr
 from jwst.extract_1d.psf_profile import psf_profile
-from jwst.extract_1d.source_location import location_from_wcs
+from jwst.extract_1d.source_location import location_from_fit, location_from_wcs
 from jwst.lib import exposure_types, pipe_utils
 from jwst.lib.wcs_utils import get_wavelengths
 
@@ -173,6 +173,7 @@ def get_extract_parameters(
     bkg_order=None,
     subtract_background=None,
     use_source_posn=None,
+    fit_position=False,
     position_offset=0.0,
     model_nod_pair=False,
     optimize_psf_location=False,
@@ -231,6 +232,10 @@ def get_extract_parameters(
         (or a default target position) will be shifted to account for
         the actual source location in the data.
         If None, a default value will be set, based on the exposure type.
+    fit_position : bool or None, optional
+        If True, the expected extraction center from use_source_posn = True
+        will be shifted based on a fit to the source's cross dispersion light
+        profile.
     position_offset : float or None, optional
         Pixel offset to apply to the nominal source location.
         If None, the value specified in ``ref_dict`` will be used or it
@@ -276,6 +281,7 @@ def get_extract_parameters(
         extract_params["subtract_background"] = False
         extract_params["extraction_type"] = "box"
         extract_params["use_source_posn"] = False  # no source position correction
+        extract_params["fit_position"] = False  # Do not fit the source's position
         extract_params["position_offset"] = 0.0
         extract_params["model_nod_pair"] = False
         extract_params["optimize_psf_location"] = False
@@ -350,30 +356,39 @@ def get_extract_parameters(
                         # If the user supplied a value, use that value.
                         extract_params["bkg_order"] = bkg_order
 
+                    # Set fit_position
+                    extract_params["fit_position"] = fit_position
                     # Set use_source_posn based on hierarchy of priorities:
                     # parameter value on the command line is highest precedence,
                     # then parameter value from the extract1d reference file,
                     # and finally a default setting based on exposure type.
-
-                    # value from the ref file
+                    # value from the ref file.  If fit_position is True,
+                    # force the usage of use_source_posn.
                     use_source_posn_aper = aper.get("use_source_posn", None)
-                    if use_source_posn is None:
-                        # no value set on command line
-                        if use_source_posn_aper is None:
-                            # no value set in ref file - use a suitable default
-                            if meta.exposure.type in SRCPOS_EXPTYPES:
-                                use_source_posn = True
-                                log.info(
-                                    f"Turning on source position correction "
-                                    f"for exp_type = {meta.exposure.type}"
-                                )
+                    if fit_position:
+                        use_source_posn = True
+                    else:
+                        if use_source_posn is None:
+                            # no value set on command line
+                            if use_source_posn_aper is None:
+                                # no value set in ref file - use a suitable default
+                                if meta.exposure.type in SRCPOS_EXPTYPES:
+                                    use_source_posn = True
+                                    log.info(
+                                        f"Turning on source position correction "
+                                        f"for exp_type = {meta.exposure.type}"
+                                    )
+                                else:
+                                    use_source_posn = False
                             else:
-                                use_source_posn = False
-                        else:
-                            # use the value from the ref file
-                            use_source_posn = use_source_posn_aper
+                                # use the value from the ref file
+                                use_source_posn = use_source_posn_aper
                     extract_params["use_source_posn"] = use_source_posn
-                    extract_params["position_offset"] = position_offset
+                    # IF the source position is being fit, apply no position offsets
+                    if fit_position:
+                        extract_params["position_offset"] = 0
+                    else:
+                        extract_params["position_offset"] = position_offset
                     extract_params["trace"] = None
 
                     extract_params["extract_width"] = aper.get("extract_width")
@@ -1195,7 +1210,10 @@ def define_aperture(input_model, slit, extract_params, exp_type):
     # Extract parameters are updated in place
     if extract_params["use_source_posn"]:
         # Source location from WCS
-        middle_pix, middle_wl, location, trace = location_from_wcs(input_model, slit)
+        if extract_params["fit_position"]:
+            middle_pix, middle_wl, location, trace = location_from_fit(input_model, slit)
+        else:
+            middle_pix, middle_wl, location, trace = location_from_wcs(input_model, slit)
         if location is not None:
             log.info(
                 f"Computed source location is {location:.2f}, "
@@ -2091,6 +2109,7 @@ def run_extract1d(
     log_increment=50,
     subtract_background=None,
     use_source_posn=None,
+    fit_position=False,
     position_offset=0.0,
     model_nod_pair=False,
     optimize_psf_location=True,
@@ -2138,6 +2157,10 @@ def run_extract1d(
         If `True`, the target and background positions specified in the
         reference file (or the default position, if there is no reference
         file) will be shifted to account for source position offset.
+    fit_position : bool or None, optional
+        If True, the expected extraction center from use_source_posn = True
+        will be shifted based on a fit to the source's cross dispersion light
+        profile.
     position_offset : float
         Number of pixels to shift the nominal source position in the
         cross-dispersion direction.
@@ -2292,6 +2315,7 @@ def run_extract1d(
                     bkg_order=bkg_order,
                     subtract_background=subtract_background,
                     use_source_posn=use_source_posn,
+                    fit_position=fit_position,
                     position_offset=position_offset,
                     model_nod_pair=model_nod_pair,
                     optimize_psf_location=optimize_psf_location,
@@ -2365,6 +2389,7 @@ def run_extract1d(
                     bkg_order=bkg_order,
                     subtract_background=subtract_background,
                     use_source_posn=use_source_posn,
+                    fit_position=fit_position,
                     position_offset=position_offset,
                     model_nod_pair=model_nod_pair,
                     optimize_psf_location=optimize_psf_location,

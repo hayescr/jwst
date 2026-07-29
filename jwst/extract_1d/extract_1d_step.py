@@ -29,6 +29,7 @@ class Extract1dStep(Step):
 
     extraction_type = option("box", "optimal", None, default="box") # Perform box or optimal extraction
     use_source_posn = boolean(default=None)  # use source coords to center extractions?
+    fit_position = boolean(default=False)  # fit source position to center extractions?
     position_offset = float(default=0)  # number of pixels to shift source trace in the cross-dispersion direction
     model_nod_pair = boolean(default=True)  # For optimal extraction, model a negative nod if possible
     optimize_psf_location = boolean(default=True)  # For optimal extraction, optimize source location
@@ -429,6 +430,7 @@ class Extract1dStep(Step):
                         self.log_increment,
                         self.subtract_background,
                         self.use_source_posn,
+                        self.fit_position,
                         self.position_offset,
                         self.model_nod_pair,
                         self.optimize_psf_location,
