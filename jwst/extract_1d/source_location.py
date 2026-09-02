@@ -383,64 +383,70 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
 
     good = np.isfinite(position) & np.isfinite(flux) & np.isfinite(error)
 
+    # Use a sigma clipped standard deviation as a starting guess
+    # for the order of magnitude of the gaussian profile's amplitude
+    amplitude_guess = np.nanstd(sigma_clip(flux[good]))
+
+    # Initialize the Gaussian model using the correct amplitude and mean
+    g_init = models.Gaussian1D(
+        amplitude=np.abs(amplitude_guess),  # Amplitude from the good data
+        mean=0,  # Mean in terms of the original indices
+        stddev=1,
+        name="gaussian",
+    )
+
+    # define a model for a line
+    line_orig = models.Linear1D(slope=0, intercept=0.0, name="line")
+
+    profile_model = g_init + line_orig
+
+    # Fit the Gaussian model to the data
+    fitter = fitting.LevMarLSQFitter()
+    sigclip_fitter = fitting.FittingWithOutlierRemoval(
+        fitter, sigma_clip, niter=niter, sigma=nsigma
+    )
+
     offset = 0
 
-    # Skip fitting if there is not enough good data to fit.
-    if len(flux[good]) > 6:
-        # Use a sigma clipped standard deviation as a starting guess
-        # for the order of magnitude of the gaussian profile's amplitude
-        amplitude_guess = np.nanstd(sigma_clip(flux[good]))
-
-        # Initialize the Gaussian model using the correct amplitude and mean
-        g_init = models.Gaussian1D(
-            amplitude=np.abs(amplitude_guess),  # Amplitude from the good data
-            mean=0,  # Mean in terms of the original indices
-            stddev=1,
-            name="gaussian",
-        )
-
-        # define a model for a line
-        line_orig = models.Linear1D(slope=0, intercept=0.0, name="line")
-
-        profile_model = g_init + line_orig
-
-        # Fit the Gaussian model to the data
-        fitter = fitting.LevMarLSQFitter()
-        sigclip_fitter = fitting.FittingWithOutlierRemoval(
-            fitter, sigma_clip, niter=niter, sigma=nsigma
-        )
+    fit_info = None
+    try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             fit_model, _ = sigclip_fitter(profile_model, position[good], flux[good])
-        # Check that the fit was good
-        if 1 <= fitter.fit_info["ierr"] <= 4:
-            amplitude = fit_model["gaussian"].amplitude.value
-            center = fit_model["gaussian"].mean.value
-            fwhm = SIGMA_TO_FWHM * fit_model["gaussian"].stddev.value
+            fit_info = fitter.fit_info["ierr"]
+    except Exception as e:
+        log.debug(f"Source position fitting failed with error {e}")
+        log.info("Failed to fit source center, using expected source position.")
 
-            # Calculate a typical error for the purposes of evaluating the S/N
-            # of the fit peak
-            typical_error = np.nanmedian(error[good])
+    # Check that the fit was good
+    if fit_info is not None and 1 <= fit_info <= 4:
+        amplitude = fit_model["gaussian"].amplitude.value
+        center = fit_model["gaussian"].mean.value
+        fwhm = SIGMA_TO_FWHM * fit_model["gaussian"].stddev.value
 
-            # Check that the center of the gaussian is within the data range
-            outside_bounds = (center > np.nanmax(position)) or (center < np.nanmin(position))
+        # Calculate a typical error for the purposes of evaluating the S/N
+        # of the fit peak
+        typical_error = np.nanmedian(error[good])
 
-            # If the gaussian amplitude is below the typical noise (at some SNR threshold)
-            # or the FWHM is smaller than a pixel apply no offset
-            if (amplitude < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
-                offset = 0
-            else:
-                offset = center
+        # Check that the center of the gaussian is within the data range
+        outside_bounds = (center > np.nanmax(position)) or (center < np.nanmin(position))
 
-            # If you need to view the fits
-            # import matplotlib.pyplot as plt
+        # If the gaussian amplitude is below the typical noise (at some SNR threshold)
+        # or the FWHM is smaller than a pixel apply no offset
+        if (amplitude < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
+            offset = 0
+        else:
+            offset = center
 
-            # pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
-            # plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
-            # plt.plot(pos_mod, fit_model(pos_mod), c="r")
-            # plt.title(f"offset = {offset:0.3f}")
-            # plt.show()
-            # plt.close()
+        # If you need to view the fits
+        # import matplotlib.pyplot as plt
+
+        # pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
+        # plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
+        # plt.plot(pos_mod, fit_model(pos_mod), c="r")
+        # plt.title(f"offset = {offset:0.3f}")
+        # plt.show()
+        # plt.close()
 
     # offset should be added to the trace
     return offset
