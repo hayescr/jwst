@@ -228,7 +228,7 @@ def location_from_wcs(input_model, slit, make_trace=True):
     return middle, middle_wl, location, trace
 
 
-def location_from_fit(input_model, slit, make_trace=True):
+def location_from_fit(input_model, slit, make_trace=True, nod_n_sigma=5):
     """
     Fit the cross-dispersion location of the spectrum.
 
@@ -245,6 +245,13 @@ def location_from_fit(input_model, slit, make_trace=True):
         The WCS and target coordinates will be retrieved from ``slit``
         unless ``slit`` is None. In that case, they will be retrieved
         from ``input_model``.
+    make_trace : bool, optional
+        If True, the source position will be calculated for each
+        dispersion element and returned in ``trace``.  If False,
+        None is returned.
+    nod_n_sigma : float, optional
+        Flags pixels with flux more than nod_n_sigma times the readnoise
+        errors below 0 to flag negative nod traces.
 
     Returns
     -------
@@ -274,11 +281,13 @@ def location_from_fit(input_model, slit, make_trace=True):
         dispaxis = slit.meta.wcsinfo.dispersion_direction
         data = slit.data
         error = slit.err
+        var_rnoise = slit.var_rnoise
     else:
         shape = input_model.data.shape[-2:]
         dispaxis = input_model.meta.wcsinfo.dispersion_direction
         data = input_model.data
         error = input_model.err
+        var_rnoise = input_model.var_rnoise
 
     # Calculate the expected source location from the WCS
     middle, middle_wl, location, trace = location_from_wcs(input_model, slit, make_trace=make_trace)
@@ -304,9 +313,17 @@ def location_from_fit(input_model, slit, make_trace=True):
 
     position = xdisp - expected_source_posn
 
+    # Mask any pixels with fluxes more than nod_n_sigma below zero
+    # to mask negative nod subtracted traces
+    good_pix = data > -1 * nod_n_sigma * np.sqrt(var_rnoise)
+    masked_data = np.full(data.shape, np.nan)
+    masked_error = np.full(data.shape, np.nan)
+    masked_data[good_pix] = data[good_pix]
+    masked_error[good_pix] = error[good_pix]
+
     # Fit the cross dispersion position of the source relative to the
     # expected trace and calculate its net offset
-    offset = _fit_source_posn(position, data, error)
+    offset = _fit_source_posn(position, masked_data, masked_error)
 
     log.info(f"Applying an offset of {offset:0.2f} pixels based on fit source position")
 
@@ -413,14 +430,14 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
             offset = center
 
         # If you need to view the fits
-        # pos_mod = np.arange(
-        #     np.nanmin(position[good]), np.nanmax(position[good]), 0.01
-        # )
-        # plt.plot(position[good], flux[good], c='k', marker='.', ls='None')
-        # plt.plot(pos_mod, fit_model(pos_mod), c='r')
-        # plt.title(f"offset = {offset:0.3f}")
-        # plt.show()
-        # plt.close()
+        import matplotlib.pyplot as plt
+
+        pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
+        plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
+        plt.plot(pos_mod, fit_model(pos_mod), c="r")
+        plt.title(f"offset = {offset:0.3f}")
+        plt.show()
+        plt.close()
 
     # offset should be added to the trace
     return offset
