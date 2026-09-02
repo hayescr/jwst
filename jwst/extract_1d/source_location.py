@@ -430,14 +430,14 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
             offset = center
 
         # If you need to view the fits
-        import matplotlib.pyplot as plt
+        # import matplotlib.pyplot as plt
 
-        pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
-        plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
-        plt.plot(pos_mod, fit_model(pos_mod), c="r")
-        plt.title(f"offset = {offset:0.3f}")
-        plt.show()
-        plt.close()
+        # pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
+        # plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
+        # plt.plot(pos_mod, fit_model(pos_mod), c="r")
+        # plt.title(f"offset = {offset:0.3f}")
+        # plt.show()
+        # plt.close()
 
     # offset should be added to the trace
     return offset
