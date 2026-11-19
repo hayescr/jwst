@@ -415,14 +415,16 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
             fit_model, _ = sigclip_fitter(profile_model, position[good], flux[good])
             fit_info = fitter.fit_info["ierr"]
     except Exception as e:
-        log.debug(f"Source position fitting failed with error {e}")
+        log.info(f"Source position fitting failed with error {e}")
         log.info("Failed to fit source center, using expected source position.")
 
     # Check that the fit was good
     if fit_info is not None and 1 <= fit_info <= 4:
-        amplitude = fit_model["gaussian"].amplitude.value
         center = fit_model["gaussian"].mean.value
         fwhm = SIGMA_TO_FWHM * fit_model["gaussian"].stddev.value
+
+        # Calculate the amplitude of the Gaussian plus background.
+        peak = fit_model(center)
 
         # Calculate a typical error for the purposes of evaluating the S/N
         # of the fit peak
@@ -433,7 +435,7 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
 
         # If the gaussian amplitude is below the typical noise (at some SNR threshold)
         # or the FWHM is smaller than a pixel apply no offset
-        if (amplitude < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
+        if (peak < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
             offset = 0
         else:
             offset = center
@@ -442,6 +444,7 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
         # import matplotlib.pyplot as plt
 
         # pos_mod = np.arange(np.nanmin(position[good]), np.nanmax(position[good]), 0.01)
+        # plt.axhspan(-typical_error, typical_error, color='b', alpha=0.1)
         # plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
         # plt.plot(pos_mod, fit_model(pos_mod), c="r")
         # plt.title(f"offset = {offset:0.3f}")
