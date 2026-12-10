@@ -228,7 +228,7 @@ def location_from_wcs(input_model, slit, make_trace=True):
     return middle, middle_wl, location, trace
 
 
-def location_from_fit(input_model, slit, make_trace=True, nod_n_sigma=5):
+def location_from_fit(input_model, slit, make_trace=True, snr=5, nod_n_sigma=5):
     """
     Fit the cross-dispersion location of the spectrum.
 
@@ -301,15 +301,19 @@ def location_from_fit(input_model, slit, make_trace=True, nod_n_sigma=5):
 
     # Determine distance of each pixel from the trace in the
     # cross-dispersion direction
+    # TODO transpose data for vertical alignment rather than transposing
+    # trace and carrying around col_axis
     expected_source_posn = location
     if dispaxis == HORIZONTAL:
         xdisp = y
+        col_axis = -2
         if trace is not None:
             expected_source_posn = trace
     else:
         xdisp = x
+        col_axis = -1
         if trace is not None:
-            expected_source_posn = np.tile(trace, (shape[1], 1)).T
+            expected_source_posn = np.tile(trace, (shape[-1], 1)).T
 
     position = xdisp - expected_source_posn
 
@@ -321,11 +325,23 @@ def location_from_fit(input_model, slit, make_trace=True, nod_n_sigma=5):
     masked_data[good_pix] = data[good_pix]
     masked_error[good_pix] = error[good_pix]
 
-    # Fit the cross dispersion position of the source relative to the
-    # expected trace and calculate its net offset
-    offset = _fit_source_posn(position, masked_data, masked_error)
+    # Select columns with pixels above a given S/N threshold.
+    snr_check = masked_data / masked_error > snr
+    good_col = np.any(snr_check, axis=col_axis)
 
-    log.info(f"Applying an offset of {offset:0.2f} pixels based on fit source position")
+    if dispaxis == HORIZONTAL:
+        fit_data = masked_data[..., good_col]
+        fit_error = masked_error[..., good_col]
+        fit_position = position[:, good_col]
+    else:
+        fit_data = masked_data[..., good_col, :]
+        fit_error = masked_error[..., good_col, :]
+        fit_position = position[good_col, :]
+
+    # Fit the cross dispersion position of the source relative to the
+    # expected trace and calculate its net offset.  Only fit the
+    # columns with high S/N pixels.
+    offset = _fit_source_posn(fit_position, fit_data, fit_error)
 
     # Add the offset to the location and trace
     location += offset
@@ -385,7 +401,11 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
 
     # Use a sigma clipped standard deviation as a starting guess
     # for the order of magnitude of the gaussian profile's amplitude
-    amplitude_guess = np.nanstd(sigma_clip(flux[good]))
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", "Warning: converting a masked element to nan.", UserWarning
+        )
+        amplitude_guess = np.nanstd(sigma_clip(flux[good]))
 
     # Initialize the Gaussian model using the correct amplitude and mean
     g_init = models.Gaussian1D(
@@ -406,8 +426,7 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
         fitter, sigma_clip, niter=niter, sigma=nsigma
     )
 
-    offset = 0
-
+    offset = None
     fit_info = None
     try:
         with warnings.catch_warnings():
@@ -415,8 +434,7 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
             fit_model, _ = sigclip_fitter(profile_model, position[good], flux[good])
             fit_info = fitter.fit_info["ierr"]
     except Exception as e:
-        log.info(f"Source position fitting failed with error {e}")
-        log.info("Failed to fit source center, using expected source position.")
+        log.debug(f"Source position fitting failed with error {e}")
 
     # Check that the fit was good
     if fit_info is not None and 1 <= fit_info <= 4:
@@ -431,13 +449,11 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
         typical_error = np.nanmedian(error[good])
 
         # Check that the center of the gaussian is within the data range
-        outside_bounds = (center > np.nanmax(position)) or (center < np.nanmin(position))
+        inside_bounds = (center < np.nanmax(position)) and (center > np.nanmin(position))
 
         # If the gaussian amplitude is below the typical noise (at some SNR threshold)
         # or the FWHM is smaller than a pixel apply no offset
-        if (peak < snr * typical_error) or (fwhm <= 1.0) or outside_bounds:
-            offset = 0
-        else:
+        if (peak > snr * typical_error) and (fwhm > 1.0) and inside_bounds:
             offset = center
 
         # If you need to view the fits
@@ -447,9 +463,18 @@ def _fit_source_posn(position, flux, error, snr=5, niter=3, nsigma=5):
         # plt.axhspan(-typical_error, typical_error, color='b', alpha=0.1)
         # plt.plot(position[good], flux[good], c="k", marker=".", ls="None")
         # plt.plot(pos_mod, fit_model(pos_mod), c="r")
-        # plt.title(f"offset = {offset:0.3f}")
+        # offset_string = "0.000"
+        # if offset is not None:
+        #     offset_string = f"{offset:0.3f}"
+        # plt.title(f"offset = {offset_string}")
         # plt.show()
         # plt.close()
+
+    if offset is None:
+        offset = 0
+        log.info("Failed to fit source center, using expected source position.")
+    else:
+        log.info(f"Applying an offset of {offset:0.2f} pixels based on fit source position.")
 
     # offset should be added to the trace
     return offset
